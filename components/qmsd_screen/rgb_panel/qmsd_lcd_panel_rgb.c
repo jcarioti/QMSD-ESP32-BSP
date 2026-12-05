@@ -188,7 +188,7 @@ static esp_err_t rgb_panel_set_gap(esp_lcd_panel_t *panel, int x_gap, int y_gap)
 #if ESP_IDF_VERSION_MAJOR >= 5
 static esp_err_t rgb_panel_disp_on_off(esp_lcd_panel_t *panel, bool off);
 #endif
-static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags);
+static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, int panel_id, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags);
 static esp_err_t lcd_rgb_panel_select_clock_src(esp_rgb_panel_t *panel, user_rgb_clock_source_t clk_src);
 static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel);
 static esp_err_t lcd_rgb_panel_configure_gpio(esp_rgb_panel_t *panel, const qmsd_lcd_rgb_panel_config_t *panel_config);
@@ -1135,7 +1135,7 @@ static esp_err_t rgb_panel_init(esp_lcd_panel_t *panel)
     esp_rgb_panel_t *rgb_panel = __containerof(panel, esp_rgb_panel_t, base);
 
     // set pixel clock frequency
-    rgb_panel->timings.pclk_hz = qmsd_lcd_hal_cal_pclk_freq(&rgb_panel->hal, rgb_panel->src_clk_hz, rgb_panel->timings.pclk_hz, 0);
+    rgb_panel->timings.pclk_hz = qmsd_lcd_hal_cal_pclk_freq(&rgb_panel->hal, rgb_panel->panel_id, rgb_panel->src_clk_hz, rgb_panel->timings.pclk_hz, 0);
     // pixel clock phase and polarity
     lcd_ll_set_clock_idle_level(rgb_panel->hal.dev, rgb_panel->timings.flags.pclk_idle_high);
     lcd_ll_set_pixel_clock_edge(rgb_panel->hal.dev, rgb_panel->timings.flags.pclk_active_neg);
@@ -1538,7 +1538,12 @@ static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel)
             .buffer_alignment = buffer_alignment,
 #endif
             .flags = {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+                .bypass_buffer_addr_align_check = true,
+                .bypass_buffer_size_align_check = true,
+#else
                 .bypass_buffer_align_check = true,
+#endif
             },
         };
         ESP_RETURN_ON_ERROR(gdma_link_mount_buffers(panel->dma_restart_link, 0, &restart_mount_cfg, 1, NULL), TAG, "mount DMA restart buffer failed");
@@ -1595,7 +1600,12 @@ static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel)
             .buffer_alignment = buffer_alignment,
 #endif
             .flags = {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+                .bypass_buffer_addr_align_check = true,
+                .bypass_buffer_size_align_check = true,
+#else
                 .bypass_buffer_align_check = true,
+#endif
             },
         };
         ESP_RETURN_ON_ERROR(gdma_link_mount_buffers(panel->dma_restart_link, 0, &restart_mount_cfg, 1, NULL), TAG, "mount DMA restart buffer failed");
@@ -1769,7 +1779,7 @@ IRAM_ATTR static void lcd_rgb_panel_try_update_pclk(esp_rgb_panel_t *rgb_panel)
     portENTER_CRITICAL_ISR(&rgb_panel->spinlock);
     if (unlikely(rgb_panel->flags.need_update_pclk)) {
         rgb_panel->flags.need_update_pclk = false;
-        rgb_panel->timings.pclk_hz = qmsd_lcd_hal_cal_pclk_freq(&rgb_panel->hal, rgb_panel->src_clk_hz, rgb_panel->timings.pclk_hz, 0);
+        rgb_panel->timings.pclk_hz = qmsd_lcd_hal_cal_pclk_freq(&rgb_panel->hal, rgb_panel->panel_id, rgb_panel->src_clk_hz, rgb_panel->timings.pclk_hz, 0);
     }
     portEXIT_CRITICAL_ISR(&rgb_panel->spinlock);
 }
@@ -1865,7 +1875,7 @@ static esp_err_t lcd_rgb_panel_select_clock_src(esp_rgb_panel_t *panel, user_rgb
     return ret;
 }
 
-static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags)
+static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, int panel_id, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags)
 {
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
     hal_utils_clk_div_t lcd_clk_div = {};
@@ -1875,17 +1885,24 @@ static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, uint32_t src_
     uint32_t pclk_hz = lcd_hal_cal_pclk_freq(hal, src_freq_hz, expect_pclk_freq_hz, 0, &lcd_clk_div);
 #endif
     LCD_CLOCK_SRC_ATOMIC() {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+        lcd_ll_set_group_clock_coeff(panel_id, lcd_clk_div.integer, lcd_clk_div.denominator, lcd_clk_div.numerator);
+#else
+        (void)panel_id;
         lcd_ll_set_group_clock_coeff(hal->dev, lcd_clk_div.integer, lcd_clk_div.denominator, lcd_clk_div.numerator);
+#endif
     }
 #else
+    (void)panel_id;
     uint32_t pclk_hz = lcd_hal_cal_pclk_freq(hal, src_freq_hz, expect_pclk_freq_hz, lcd_clk_flags);
 #endif
     return pclk_hz;
 }
 
 #else
-static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags)
+static uint32_t qmsd_lcd_hal_cal_pclk_freq(lcd_hal_context_t *hal, int panel_id, uint32_t src_freq_hz, uint32_t expect_pclk_freq_hz, int lcd_clk_flags)
 {
+    (void)panel_id;
     uint32_t pclk_prescale = src_freq_hz / expect_pclk_freq_hz;
     lcd_ll_set_pixel_clock_prescale(hal->dev, pclk_prescale);
     return src_freq_hz / pclk_prescale;
