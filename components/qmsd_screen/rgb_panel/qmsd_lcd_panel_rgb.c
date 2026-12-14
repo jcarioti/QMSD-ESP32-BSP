@@ -29,6 +29,10 @@
 #include "esp_pm.h"
 #include "esp_lcd_panel_interface.h"
 #include "qmsd_lcd_panel_rgb.h"
+#if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
+#include "qmsd_rgb_phase.h"
+#include "esp_cpu.h"
+#endif
 #include "esp_lcd_panel_ops.h"
 #include "esp_rom_gpio.h"
 #include "esp_private/esp_clk.h"
@@ -112,10 +116,8 @@
 #define LCD_RGB_INTR_ALLOC_FLAGS     ESP_INTR_FLAG_INTRDISABLED
 #endif
 #define RGB_LCD_PANEL_MAX_FB_NUM         3 // maximum supported frame buffer number
-#define LCD_RGB_PHASE_BASELINE_SAMPLES   16
-#define LCD_RGB_PHASE_BASELINE_POSITIONS 4
-#define LCD_RGB_PHASE_DESYNC_RESTART_STREAK 2
 #define LCD_RGB_PHASE_LOG_PERIOD_MS      1000
+#define LCD_RGB_RECOVERY_REPORT_MS       (6U * 60U * 60U * 1000U)
 #define LCD_RGB_PHASE_LOG_TASK_STACK     4096
 #define LCD_RGB_PHASE_LOG_TASK_PRIORITY  1
 #define LCD_RGB_PHASE_LOG_TASK_CORE      0
@@ -140,6 +142,8 @@ void qmsd_gui_record_vsync(int64_t timestamp_us) __attribute__((weak));
 typedef struct esp_rgb_panel_t esp_rgb_panel_t;
 
 #if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
+void qmsd_lcd_rgb_panel_on_recovery(const qmsd_lcd_rgb_recovery_t *event) __attribute__((weak));
+
 typedef struct {
     uint32_t frame_px;
     uint32_t chunk_px;
@@ -159,21 +163,18 @@ typedef struct {
     uint32_t last_wraps_since_vsync;
     uint32_t anomalies;
     uint32_t eof_anomalies;
-    uint32_t baseline_resets;
-    uint32_t baseline_overflow;
-    uint32_t baseline_eof_min;
-    uint32_t baseline_eof_max;
+    uint32_t expected_pos_px;
+    uint32_t expected_eofs;
+    uint32_t missing_eofs;
+    uint32_t max_refill_cycles;
     uint32_t swap_wait_calls;
     uint32_t swap_wait_total_us;
     uint32_t swap_wait_max_us;
     uint32_t swap_wait_vsync_cross;
     uint32_t swap_wait_wrap_cross;
     uint32_t swap_wait_timeout;
-    uint32_t baseline_pos_px[LCD_RGB_PHASE_BASELINE_POSITIONS];
-    uint8_t baseline_pos_count;
-    uint8_t baseline_samples;
-    uint8_t desync_streak;
-    bool baseline_valid;
+    qmsd_rgb_phase_t recovery;
+    qmsd_lcd_rgb_recovery_t last_recovery;
 } lcd_rgb_phase_monitor_t;
 #endif
 
@@ -205,10 +206,6 @@ static void lcd_rgb_panel_phase_record_swap_wait(esp_rgb_panel_t *panel,
                                                  BaseType_t result);
 #if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
 static void lcd_rgb_panel_log_runtime_config(const esp_rgb_panel_t *panel);
-#endif
-#if RGB_PANEL_HAS_RESTART_RECOVERY
-static void lcd_rgb_panel_phase_record_restart(esp_rgb_panel_t *panel);
-static void lcd_rgb_panel_phase_relearn_baseline(esp_rgb_panel_t *panel);
 #endif
 
 struct esp_rgb_panel_t {
@@ -281,57 +278,6 @@ static IRAM_ATTR uint32_t lcd_rgb_panel_phase_distance_px(uint32_t a, uint32_t b
     return delta;
 }
 
-static IRAM_ATTR uint32_t lcd_rgb_panel_phase_tolerance_px(const esp_rgb_panel_t *panel)
-{
-    uint32_t line_px = panel && panel->timings.h_res ? panel->timings.h_res : 480;
-    return line_px * 2U;
-}
-
-static IRAM_ATTR bool lcd_rgb_panel_phase_matches_baseline(const esp_rgb_panel_t *panel,
-                                                           uint32_t pos_px,
-                                                           uint32_t *out_delta_px)
-{
-    const lcd_rgb_phase_monitor_t *phase = &panel->phase;
-    uint32_t best_delta = phase->frame_px;
-    uint32_t tolerance_px = lcd_rgb_panel_phase_tolerance_px(panel);
-
-    for (uint8_t i = 0; i < phase->baseline_pos_count; i++) {
-        uint32_t delta = lcd_rgb_panel_phase_distance_px(pos_px,
-                                                         phase->baseline_pos_px[i],
-                                                         phase->frame_px);
-        if (delta < best_delta) {
-            best_delta = delta;
-        }
-        if (delta <= tolerance_px) {
-            if (out_delta_px) {
-                *out_delta_px = delta;
-            }
-            return true;
-        }
-    }
-
-    if (out_delta_px) {
-        *out_delta_px = best_delta;
-    }
-    return false;
-}
-
-static IRAM_ATTR void lcd_rgb_panel_phase_add_baseline_pos(esp_rgb_panel_t *panel, uint32_t pos_px)
-{
-    lcd_rgb_phase_monitor_t *phase = &panel->phase;
-    uint32_t delta = 0;
-    if (phase->baseline_pos_count > 0 &&
-        lcd_rgb_panel_phase_matches_baseline(panel, pos_px, &delta)) {
-        return;
-    }
-
-    if (phase->baseline_pos_count < LCD_RGB_PHASE_BASELINE_POSITIONS) {
-        phase->baseline_pos_px[phase->baseline_pos_count++] = pos_px;
-    } else {
-        phase->baseline_overflow++;
-    }
-}
-
 static void lcd_rgb_panel_phase_init(esp_rgb_panel_t *panel)
 {
     if (!panel) {
@@ -350,6 +296,14 @@ static void lcd_rgb_panel_phase_init(esp_rgb_panel_t *panel)
 
     panel->phase.frame_px = (uint32_t)(panel->fb_size / (size_t)bytes_per_pixel);
     panel->phase.chunk_px = (uint32_t)(panel->bb_size / (size_t)bytes_per_pixel);
+    if (!panel->phase.frame_px || !panel->phase.chunk_px) {
+        return;
+    }
+
+    // The DMA ring holds exactly two prefilled chunks. Each full scan consumes
+    // an even number of chunks, so the next source position cannot change.
+    panel->phase.expected_pos_px = (2U * panel->phase.chunk_px) % panel->phase.frame_px;
+    panel->phase.expected_eofs = panel->phase.frame_px / panel->phase.chunk_px;
 }
 
 static IRAM_ATTR void lcd_rgb_panel_phase_record_eof(esp_rgb_panel_t *panel,
@@ -411,32 +365,30 @@ static void lcd_rgb_panel_phase_record_swap_wait(esp_rgb_panel_t *panel,
 }
 
 #if RGB_PANEL_HAS_RESTART_RECOVERY
-static IRAM_ATTR void lcd_rgb_panel_phase_record_restart(esp_rgb_panel_t *panel)
+static IRAM_ATTR void lcd_rgb_panel_phase_record_restart(esp_rgb_panel_t *panel, bool force_frame_origin)
 {
     if (!panel || !panel->phase.frame_px || !panel->phase.chunk_px) {
         return;
     }
 
-    panel->phase.restart_total++;
-    panel->phase.baseline_resets++;
-}
-
-static IRAM_ATTR void lcd_rgb_panel_phase_relearn_baseline(esp_rgb_panel_t *panel)
-{
-    if (!panel || !panel->phase.frame_px || !panel->phase.chunk_px) {
-        return;
-    }
-
-    // A forced-origin restart re-anchors scanout at a legitimate new phase, so
-    // the learned baseline no longer applies; without relearning it, every
-    // following VSYNC reads as desynced and forces another restart, forever.
     lcd_rgb_phase_monitor_t *phase = &panel->phase;
-    phase->baseline_valid = false;
-    phase->baseline_samples = 0;
-    phase->baseline_pos_count = 0;
-    phase->baseline_eof_min = 0;
-    phase->baseline_eof_max = 0;
-    phase->desync_streak = 0;
+    phase->restart_total++;
+    if (!force_frame_origin) {
+        return;
+    }
+
+    // Preserve the failing scan, not the normal sample visible a second later.
+    qmsd_lcd_rgb_recovery_t *event = &phase->last_recovery;
+    portENTER_CRITICAL_ISR(&panel->spinlock);
+    event->pos_px = phase->last_pos_px;
+    event->expected_pos_px = phase->expected_pos_px;
+    event->expected_eofs = phase->expected_eofs;
+    event->missing_eofs = phase->missing_eofs;
+    event->max_refill_cycles = phase->max_refill_cycles;
+    __atomic_store_n(&event->restart_total, phase->restart_total, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL_ISR(&panel->spinlock);
+    phase->missing_eofs = 0;
+    phase->max_refill_cycles = 0;
 }
 #endif
 
@@ -464,46 +416,29 @@ static IRAM_ATTR bool lcd_rgb_panel_phase_record_vsync(esp_rgb_panel_t *panel)
         phase->max_eofs_since_vsync = eofs_since_vsync;
     }
 
-    uint32_t delta_px = 0;
-    if (!phase->baseline_valid) {
-        lcd_rgb_panel_phase_add_baseline_pos(panel, pos_px);
-        if (phase->baseline_eof_min == 0 || eofs_since_vsync < phase->baseline_eof_min) {
-            phase->baseline_eof_min = eofs_since_vsync;
-        }
-        if (eofs_since_vsync > phase->baseline_eof_max) {
-            phase->baseline_eof_max = eofs_since_vsync;
-        }
-        phase->baseline_samples++;
-        phase->last_delta_px = 0;
-        if (phase->baseline_samples >= LCD_RGB_PHASE_BASELINE_SAMPLES) {
-            phase->baseline_valid = true;
-        }
-        return false;
-    }
-
-    bool desynced = false;
-    if (!lcd_rgb_panel_phase_matches_baseline(panel, pos_px, &delta_px)) {
-        phase->anomalies++;
-        desynced = true;
-    }
-    if (eofs_since_vsync < phase->baseline_eof_min || eofs_since_vsync > phase->baseline_eof_max) {
-        phase->eof_anomalies++;
-        desynced = true;
-    }
+    uint32_t delta_px = lcd_rgb_panel_phase_distance_px(pos_px, phase->expected_pos_px, phase->frame_px);
     phase->last_delta_px = delta_px;
     if (delta_px > phase->max_delta_px) {
         phase->max_delta_px = delta_px;
     }
-    if (!desynced) {
-        phase->desync_streak = 0;
-        return false;
+    if (delta_px != 0) {
+        phase->anomalies++;
     }
-    if (phase->desync_streak < UINT8_MAX) {
-        phase->desync_streak++;
+    if (eofs_since_vsync != phase->expected_eofs) {
+        phase->eof_anomalies++;
+        if (eofs_since_vsync < phase->expected_eofs) {
+            phase->missing_eofs += phase->expected_eofs - eofs_since_vsync;
+        }
     }
-    // Only consecutive desynced VSYNCs justify a forced restart; a one-off
-    // anomaly is indistinguishable from ISR jitter.
-    return phase->desync_streak >= LCD_RGB_PHASE_DESYNC_RESTART_STREAK;
+
+    // A late interrupt can produce 19 then 21 callbacks but restore the
+    // correct origin. Only a persistent cursor error calls for a restart.
+    bool restart = qmsd_rgb_phase_step(&phase->recovery, delta_px != 0);
+    if (qmsd_rgb_phase_aligned(&phase->recovery)) {
+        phase->missing_eofs = 0;
+        phase->max_refill_cycles = 0;
+    }
+    return restart;
 }
 
 void qmsd_lcd_rgb_panel_phase_stats_log(void)
@@ -579,26 +514,15 @@ void qmsd_lcd_rgb_panel_phase_stats_log(void)
     last_swap_wait_wrap_cross = swap_wait_wrap_cross;
     last_swap_wait_timeout = swap_wait_timeout;
 
-    uint32_t base0 = phase->baseline_pos_count > 0 ? phase->baseline_pos_px[0] : 0;
-    uint32_t base1 = phase->baseline_pos_count > 1 ? phase->baseline_pos_px[1] : 0;
-    uint32_t base2 = phase->baseline_pos_count > 2 ? phase->baseline_pos_px[2] : 0;
-    uint32_t base3 = phase->baseline_pos_count > 3 ? phase->baseline_pos_px[3] : 0;
-
     ESP_LOGI(TAG,
-             "phase vsync=%lu phase_vsync=%lu eof=%lu phase_eof=%lu pos_px=%lu base_count=%u base_px=%lu,%lu,%lu,%lu base_valid=%u base_eof=%lu..%lu desync=%lu phase_desync=%lu eof_desync=%lu phase_eof_desync=%lu delta_px=%lu max_delta_px=%lu eof_since=%lu eof_range=%lu..%lu wraps=%lu phase_wraps=%lu last_wraps=%lu starts=%lu phase_starts=%lu restarts=%lu phase_restarts=%lu swap=%lu swap_avg_us=%lu swap_max_us=%lu swap_vsync=%lu swap_wrap=%lu swap_timeout=%lu chunk_px=%lu frame_px=%lu fb=%u hope=%u overflow=%lu resets=%lu",
+             "phase vsync=%lu phase_vsync=%lu eof=%lu phase_eof=%lu pos_px=%lu base_px=%lu base_eof=%lu desync=%lu phase_desync=%lu eof_desync=%lu phase_eof_desync=%lu delta_px=%lu max_delta_px=%lu eof_since=%lu eof_range=%lu..%lu wraps=%lu phase_wraps=%lu last_wraps=%lu starts=%lu phase_starts=%lu restarts=%lu phase_restarts=%lu swap=%lu swap_avg_us=%lu swap_max_us=%lu swap_vsync=%lu swap_wrap=%lu swap_timeout=%lu chunk_px=%lu frame_px=%lu fb=%u hope=%u",
              (unsigned long)vsync_total,
              (unsigned long)phase_vsync,
              (unsigned long)eof_total,
              (unsigned long)phase_eof,
              (unsigned long)phase->last_pos_px,
-             (unsigned)phase->baseline_pos_count,
-             (unsigned long)base0,
-             (unsigned long)base1,
-             (unsigned long)base2,
-             (unsigned long)base3,
-             phase->baseline_valid ? 1U : 0U,
-             (unsigned long)phase->baseline_eof_min,
-             (unsigned long)phase->baseline_eof_max,
+             (unsigned long)phase->expected_pos_px,
+             (unsigned long)phase->expected_eofs,
              (unsigned long)anomalies,
              (unsigned long)phase_desync,
              (unsigned long)eof_anomalies,
@@ -624,14 +548,12 @@ void qmsd_lcd_rgb_panel_phase_stats_log(void)
              (unsigned long)phase->chunk_px,
              (unsigned long)phase->frame_px,
              (unsigned)panel->cur_fb_index,
-             (unsigned)panel->cur_fb_index_hope,
-             (unsigned long)phase->baseline_overflow,
-             (unsigned long)phase->baseline_resets);
+             (unsigned)panel->cur_fb_index_hope);
 
     if (phase_desync > 0 || phase_eof_desync > 0 ||
         restart_risk || phase_swap_wait_timeout > 0) {
         ESP_LOGW(TAG,
-                 "phase-risk desync=%lu eof_desync=%lu restart_risk=%u phase_vsync=%lu phase_restarts=%lu swap_timeout=%lu pos_px=%lu base_px=%lu,%lu,%lu,%lu delta_px=%lu eof_since=%lu eof_baseline=%lu..%lu wraps=%lu swap_vsync=%lu swap_wrap=%lu",
+                 "phase-risk desync=%lu eof_desync=%lu restart_risk=%u phase_vsync=%lu phase_restarts=%lu swap_timeout=%lu pos_px=%lu base_px=%lu delta_px=%lu eof_since=%lu eof_baseline=%lu wraps=%lu swap_vsync=%lu swap_wrap=%lu",
                  (unsigned long)phase_desync,
                  (unsigned long)phase_eof_desync,
                  restart_risk ? 1U : 0U,
@@ -639,25 +561,39 @@ void qmsd_lcd_rgb_panel_phase_stats_log(void)
                  (unsigned long)phase_restarts,
                  (unsigned long)phase_swap_wait_timeout,
                  (unsigned long)phase->last_pos_px,
-                 (unsigned long)base0,
-                 (unsigned long)base1,
-                 (unsigned long)base2,
-                 (unsigned long)base3,
+                 (unsigned long)phase->expected_pos_px,
                  (unsigned long)phase->last_delta_px,
                  (unsigned long)phase->last_eofs_since_vsync,
-                 (unsigned long)phase->baseline_eof_min,
-                 (unsigned long)phase->baseline_eof_max,
+                 (unsigned long)phase->expected_eofs,
                  (unsigned long)phase->last_wraps_since_vsync,
                  (unsigned long)phase_swap_wait_vsync_cross,
                  (unsigned long)phase_swap_wait_wrap_cross);
     }
 }
 
+static void lcd_rgb_panel_report_recovery(esp_rgb_panel_t *panel, qmsd_rgb_report_t *report)
+{
+    if (!panel || !qmsd_lcd_rgb_panel_on_recovery) {
+        return;
+    }
+    uint32_t total = __atomic_load_n(&panel->phase.last_recovery.restart_total, __ATOMIC_ACQUIRE);
+    if (!total || !qmsd_rgb_report_due(report, total, esp_timer_get_time() / 1000, LCD_RGB_RECOVERY_REPORT_MS)) {
+        return;
+    }
+    // No lock on the healthy path. Release it before formatting or queueing.
+    portENTER_CRITICAL(&panel->spinlock);
+    qmsd_lcd_rgb_recovery_t event = panel->phase.last_recovery;
+    portEXIT_CRITICAL(&panel->spinlock);
+    qmsd_lcd_rgb_panel_on_recovery(&event);
+}
+
 static void lcd_rgb_panel_phase_stats_log_task(void *arg)
 {
     (void)arg;
+    qmsd_rgb_report_t report = {0};
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(LCD_RGB_PHASE_LOG_PERIOD_MS));
+        lcd_rgb_panel_report_recovery(s_phase_monitor_panel, &report);
         if (esp_log_level_get(TAG) >= ESP_LOG_INFO) {
             qmsd_lcd_rgb_panel_phase_stats_log();
         }
@@ -716,14 +652,10 @@ static inline void lcd_rgb_panel_phase_record_swap_wait(esp_rgb_panel_t *panel,
 }
 
 #if RGB_PANEL_HAS_RESTART_RECOVERY
-static inline IRAM_ATTR void lcd_rgb_panel_phase_record_restart(esp_rgb_panel_t *panel)
+static inline IRAM_ATTR void lcd_rgb_panel_phase_record_restart(esp_rgb_panel_t *panel, bool force_frame_origin)
 {
     (void)panel;
-}
-
-static inline IRAM_ATTR void lcd_rgb_panel_phase_relearn_baseline(esp_rgb_panel_t *panel)
-{
-    (void)panel;
+    (void)force_frame_origin;
 }
 #endif
 
@@ -1475,7 +1407,16 @@ static IRAM_ATTR bool lcd_rgb_panel_eof_handler(gdma_channel_handle_t dma_chan, 
     int bb = (desc == &panel->dma_nodes[panel->num_dma_nodes - 1]) ? 0 : 1;
 #endif
     int before_pos_px = panel->bounce_pos_px;
+#if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
+    uint32_t start_cycles = esp_cpu_get_cycle_count();
+#endif
     bool need_yield = lcd_rgb_panel_fill_bounce_buffer(panel, panel->bounce_buffer[bb]);
+#if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
+    uint32_t cycles = esp_cpu_get_cycle_count() - start_cycles;
+    if (cycles > panel->phase.max_refill_cycles) {
+        panel->phase.max_refill_cycles = cycles;
+    }
+#endif
     lcd_rgb_panel_phase_record_eof(panel, before_pos_px, panel->bounce_pos_px);
     return need_yield;
 }
@@ -1699,10 +1640,6 @@ static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel)
 #if RGB_PANEL_HAS_RESTART_RECOVERY
 static IRAM_ATTR void lcd_rgb_panel_restart_transmission_in_isr(esp_rgb_panel_t *panel, bool force_frame_origin)
 {
-    lcd_rgb_panel_phase_record_restart(panel);
-    if (force_frame_origin) {
-        lcd_rgb_panel_phase_relearn_baseline(panel);
-    }
     int bytes_per_pixel = panel->bits_per_pixel / 8;
     int bb_size_px = bytes_per_pixel > 0 ? panel->bb_size / bytes_per_pixel : 0;
     if (panel->bb_size) {
@@ -1740,6 +1677,8 @@ static IRAM_ATTR void lcd_rgb_panel_restart_transmission_in_isr(esp_rgb_panel_t 
             lcd_rgb_panel_fill_bounce_buffer(panel, panel->bounce_buffer[1]);
         }
     }
+    // Publish only after DMA and both buffers are ready.
+    lcd_rgb_panel_phase_record_restart(panel, force_frame_origin);
 }
 #endif
 

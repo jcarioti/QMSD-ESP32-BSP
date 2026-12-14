@@ -74,9 +74,8 @@ menu "QMSD Hal"
         depends on ZX3D95CE01S_TR_4848
         default n
         help
-            Compile in RGB panel phase counters and diagnostic logs for
-            investigating DMA bounce-buffer timing. Leave disabled for normal
-            production builds.
+            Track RGB bounce-buffer timing. The phase task prints detailed
+            counters only when the lcd_panel.rgb tag is at INFO or higher.
 
     config QMSD_RGB_RESTART_ON_PHASE_DESYNC
         bool "Restart RGB stream only after phase desync"
@@ -86,9 +85,9 @@ menu "QMSD Hal"
         help
             Keep the RGB restart link available, but do not restart GDMA on
             every VSYNC. Instead, restart only when the phase monitor detects
-            that the bounce-buffer stream has slipped away from the learned
-            frame origin. This avoids permanent scanout shifts without adding
-            a per-frame restart that can itself shift a late VSYNC frame.
+            that the source cursor has missed the two-buffer prefill position
+            for two consecutive frames. Persistent faults retry at a reduced
+            rate. Neither startup nor recovery learns positions from samples.
 
     menu "QMSD Board Backlight"
         config QMSD_BOARD_BACKLIGHT_VALUE

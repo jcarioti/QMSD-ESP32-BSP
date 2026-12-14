@@ -90,6 +90,19 @@ typedef struct {
 typedef struct {
 } qmsd_lcd_rgb_panel_event_data_t;
 
+/** Source position at a forced restart, not a measurement of the glass. */
+typedef struct {
+    uint32_t pos_px;
+    uint32_t expected_pos_px;
+    uint32_t expected_eofs;
+    uint32_t missing_eofs;
+    uint32_t max_refill_cycles;
+    uint32_t restart_total;
+} qmsd_lcd_rgb_recovery_t;
+
+/** Optional application hook. Called from the phase task, never from an ISR. */
+void qmsd_lcd_rgb_panel_on_recovery(const qmsd_lcd_rgb_recovery_t *event);
+
 /**
  * @brief RGB LCD VSYNC event callback prototype
  *
