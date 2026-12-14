@@ -252,7 +252,13 @@ struct esp_rgb_panel_t {
         uint32_t avoid_te: 1;
     } flags;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
-    uint8_t bb_eof_count;
+    uint8_t next_bb;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+    uintptr_t bb_eof_desc[2];
+#if CONFIG_IDF_TARGET_ESP32S3
+    int dma_channel_id;
+#endif
+#endif
     gdma_link_list_handle_t dma_bb_link; // DMA link list for bounce buffer
     gdma_link_list_handle_t dma_fb_links[RGB_LCD_PANEL_MAX_FB_NUM]; // DMA link lists for multiple frame buffers
 #if RGB_PANEL_HAS_RESTART_RECOVERY
@@ -850,7 +856,6 @@ esp_err_t qmsd_lcd_new_rgb_panel(const qmsd_lcd_rgb_panel_config_t *rgb_panel_co
 
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
     rgb_panel = heap_caps_calloc(1, sizeof(esp_rgb_panel_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT);
-    rgb_panel->bb_eof_count = 0;
     ESP_GOTO_ON_FALSE(rgb_panel, ESP_ERR_NO_MEM, err, TAG, "no mem for rgb panel");
 #else
     // calculate the number of DMA descriptors
@@ -1353,6 +1358,20 @@ static esp_err_t lcd_rgb_panel_configure_gpio(esp_rgb_panel_t *panel, const qmsd
     return ESP_OK;
 }
 
+static IRAM_ATTR bool lcd_rgb_panel_advance_source(esp_rgb_panel_t *panel)
+{
+    int bytes_per_pixel = panel->bits_per_pixel / 8;
+    panel->bounce_pos_px += panel->bb_size / bytes_per_pixel;
+    if (panel->bounce_pos_px < panel->fb_size / bytes_per_pixel) {
+        return false;
+    }
+    panel->bounce_pos_px = 0;
+    panel->cur_fb_index = panel->cur_fb_index_hope;
+    BaseType_t high_task_awoken = pdFALSE;
+    xSemaphoreGiveFromISR(panel->swap_ready, &high_task_awoken);
+    return high_task_awoken;
+}
+
 static IRAM_ATTR bool lcd_rgb_panel_fill_bounce_buffer(esp_rgb_panel_t *panel, uint8_t *buffer)
 {
     bool need_yield = false;
@@ -1376,15 +1395,7 @@ static IRAM_ATTR bool lcd_rgb_panel_fill_bounce_buffer(esp_rgb_panel_t *panel, u
             Cache_Invalidate_Addr((uint32_t)&panel->fbs[panel->cur_fb_index][panel->bounce_pos_px * bytes_per_pixel], panel->bb_size);
         }
     }
-    panel->bounce_pos_px += panel->bb_size / bytes_per_pixel;
-    // If the bounce pos is larger than the frame buffer size, wrap around so the next isr starts pre-loading the next frame.
-    if (panel->bounce_pos_px >= panel->fb_size / bytes_per_pixel) {
-        panel->bounce_pos_px = 0;
-        panel->cur_fb_index = panel->cur_fb_index_hope;
-        BaseType_t high_task_awoken = pdFALSE;
-        xSemaphoreGiveFromISR(panel->swap_ready, &high_task_awoken);
-        need_yield |= high_task_awoken;
-    }
+    need_yield |= lcd_rgb_panel_advance_source(panel);
     if (!panel->flags.no_fb) {
         // Preload the next bit of buffer from psram
         Cache_Start_DCache_Preload((uint32_t)&panel->fbs[panel->cur_fb_index][panel->bounce_pos_px * bytes_per_pixel],
@@ -1398,8 +1409,25 @@ static IRAM_ATTR bool lcd_rgb_panel_eof_handler(gdma_channel_handle_t dma_chan, 
 {
     esp_rgb_panel_t *panel = (esp_rgb_panel_t *)user_data;
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
-    int bb = panel->bb_eof_count % 2;
-    panel->bb_eof_count++;
+    int bb = panel->next_bb;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+#if CONFIG_IDF_TARGET_ESP32S3
+    // IDF clears the IRQ before reading the descriptor. If another EOF
+    // arrived in between, leave it pending and service its slot only once.
+    if (gdma_ll_tx_get_interrupt_status(GDMA_LL_GET_HW(0), panel->dma_channel_id, true) & GDMA_LL_EVENT_TX_EOF) {
+        return false;
+    }
+#endif
+    // GDMA latches the latest completed descriptor, not a queue of EOFs.
+    // Never refill the active buffer on the strength of callback parity.
+    uintptr_t completed = (uintptr_t)event_data->tx_eof_desc_addr;
+    if (completed != panel->bb_eof_desc[bb]) {
+        bb ^= 1;
+        if (completed != panel->bb_eof_desc[bb]) {
+            return false;
+        }
+    }
+#endif
 #else
     dma_descriptor_t *desc = (dma_descriptor_t *)event_data->tx_eof_desc_addr;
     // Figure out which bounce buffer to write to.
@@ -1410,7 +1438,16 @@ static IRAM_ATTR bool lcd_rgb_panel_eof_handler(gdma_channel_handle_t dma_chan, 
 #if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
     uint32_t start_cycles = esp_cpu_get_cycle_count();
 #endif
-    bool need_yield = lcd_rgb_panel_fill_bounce_buffer(panel, panel->bounce_buffer[bb]);
+    bool need_yield = false;
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
+    if (bb != panel->next_bb) {
+        // One refill is already too late. Advance past it without copying
+        // or counting a fictitious EOF. VSYNC catches larger residual slips.
+        need_yield = lcd_rgb_panel_advance_source(panel);
+    }
+    panel->next_bb = bb ^ 1;
+#endif
+    need_yield |= lcd_rgb_panel_fill_bounce_buffer(panel, panel->bounce_buffer[bb]);
 #if CONFIG_QMSD_RGB_PANEL_PHASE_TELEMETRY
     uint32_t cycles = esp_cpu_get_cycle_count() - start_cycles;
     if (cycles > panel->phase.max_refill_cycles) {
@@ -1457,6 +1494,11 @@ static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel)
             mount_cfgs[i].flags.mark_eof = true;  // we use the DMA EOF interrupt to copy the frame buffer (partially) to the bounce buffer
         }
         ESP_RETURN_ON_ERROR(gdma_link_mount_buffers(panel->dma_bb_link, 0, mount_cfgs, 2, NULL), TAG, "mount DMA bounce buffers failed");
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0)
+        // Only the final node of each buffer has mark_eof. Resolve once, outside the ISR.
+        panel->bb_eof_desc[0] = gdma_link_get_item_addr(panel->dma_bb_link, num_dma_nodes_per_bounce_buffer - 1);
+        panel->bb_eof_desc[1] = gdma_link_get_item_addr(panel->dma_bb_link, -1);
+#endif
 #if RGB_PANEL_HAS_RESTART_RECOVERY
         // Match the actual first mounted node; IDF 6 shortens node lengths for buffer alignment.
         size_t restart_length = gdma_link_get_length(panel->dma_bb_link, 0);
@@ -1631,7 +1673,12 @@ static esp_err_t lcd_rgb_panel_create_trans_link(esp_rgb_panel_t *panel)
         gdma_tx_event_callbacks_t cbs = {
             .on_trans_eof = lcd_rgb_panel_eof_handler,
         };
-        gdma_register_tx_event_callbacks(panel->dma_chan, &cbs, panel);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 1, 0) && CONFIG_IDF_TARGET_ESP32S3
+        ESP_RETURN_ON_ERROR(gdma_get_channel_id(panel->dma_chan, &panel->dma_channel_id),
+                            TAG, "get LCD DMA channel failed");
+#endif
+        ESP_RETURN_ON_ERROR(gdma_register_tx_event_callbacks(panel->dma_chan, &cbs, panel),
+                            TAG, "register bounce buffer callback failed");
     }
 
     return ESP_OK;
@@ -1643,12 +1690,12 @@ static IRAM_ATTR void lcd_rgb_panel_restart_transmission_in_isr(esp_rgb_panel_t 
     int bytes_per_pixel = panel->bits_per_pixel / 8;
     int bb_size_px = bytes_per_pixel > 0 ? panel->bb_size / bytes_per_pixel : 0;
     if (panel->bb_size) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
+        panel->next_bb = 0;
+#endif
         if (force_frame_origin) {
             panel->bounce_pos_px = 0;
             panel->cur_fb_index = panel->cur_fb_index_hope;
-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
-            panel->bb_eof_count = 0;
-#endif
         }
         // Catch de-synced frame buffer and reset if needed.
         if (panel->bounce_pos_px > bb_size_px * 2) {
@@ -1698,6 +1745,7 @@ static void lcd_rgb_panel_start_transmission(esp_rgb_panel_t *rgb_panel)
     }
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
     if (rgb_panel->bb_size) {
+        rgb_panel->next_bb = 0;
         gdma_start(rgb_panel->dma_chan, gdma_link_get_head_addr(rgb_panel->dma_bb_link));
     }  else {
         gdma_start(rgb_panel->dma_chan, gdma_link_get_head_addr(rgb_panel->dma_fb_links[rgb_panel->cur_fb_index]));
