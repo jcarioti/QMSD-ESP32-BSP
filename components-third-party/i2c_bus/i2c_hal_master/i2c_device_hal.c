@@ -27,6 +27,7 @@ static esp_err_t i2c_add_transaction_device(qmsd_i2c_port_handle_t *port_handle,
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .scl_speed_hz = port_handle->freq_hz,
         .device_address = device_addr,
+        .scl_wait_us = I2C_SCL_WAIT_US,
     };
 
     return i2c_master_bus_add_device(port_handle->bus_handle, &i2c_dev_conf, out_dev);

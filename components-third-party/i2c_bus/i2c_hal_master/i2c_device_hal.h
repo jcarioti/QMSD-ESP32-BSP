@@ -32,7 +32,10 @@ typedef struct _i2c_device_t {
 #define I2C_MUTEX_TAKE(x)           xSemaphoreTakeRecursive(x, portMAX_DELAY)
 #define I2C_MUTEX_GIVE(x)           xSemaphoreGiveRecursive(x)           
 
-#define I2C_TIMEOUT_MS (100)
+// SCD30 can stretch SCL up to 150 ms; size HW stretch limit and SW transfer
+// timeout with margin above both SCD30 spec and ESP32-S3's 2^23/40MHz (~210 ms) step.
+#define I2C_SCL_WAIT_US (150000)
+#define I2C_TIMEOUT_MS (250)
 #define I2C_DEVICE_TAG "I2C-Dev"
 
 #ifndef I2C_NUM_MAX
