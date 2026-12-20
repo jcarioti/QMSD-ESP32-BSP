@@ -21,13 +21,13 @@ static qmsd_i2c_port_handle_t *i2c_port_handle_from_int(int i2c_port)
     return (qmsd_i2c_port_handle_t *)(intptr_t)i2c_port;
 }
 
-static esp_err_t i2c_add_transaction_device(qmsd_i2c_port_handle_t *port_handle, uint8_t device_addr, i2c_master_dev_handle_t *out_dev)
+static esp_err_t i2c_add_transaction_device(qmsd_i2c_port_handle_t *port_handle, const i2c_device_t *device, i2c_master_dev_handle_t *out_dev)
 {
     i2c_device_config_t i2c_dev_conf = {
         .dev_addr_length = I2C_ADDR_BIT_LEN_7,
         .scl_speed_hz = port_handle->freq_hz,
-        .device_address = device_addr,
-        .scl_wait_us = I2C_SCL_WAIT_US,
+        .device_address = device->addr,
+        .scl_wait_us = device->scl_wait_us,
     };
 
     return i2c_master_bus_add_device(port_handle->bus_handle, &i2c_dev_conf, out_dev);
@@ -90,24 +90,26 @@ int i2c_dev_deinit(int i2c_port) {
 // reg len (byte): 0, 1, 2
 // data: NULL or data
 // return:
-int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, const uint8_t* data, uint16_t length) {
+int i2c_dev_write_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, const uint8_t* data, uint16_t length) {
+    const int i2c_port = device->i2c_port->port;
     if (i2c_port == I2C_PORT_NO_INIT || (length > 0 && data == NULL)) {
         return I2C_FAIL;
     }
 
     qmsd_i2c_port_handle_t *port_handle = i2c_port_handle_from_int(i2c_port);
     if (reg_len + length == 0) { // i2c_scan
-        return i2c_master_probe(port_handle->bus_handle, device_addr, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
+        return i2c_master_probe(port_handle->bus_handle, device->addr, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
     }
 
     i2c_master_dev_handle_t dev = NULL;
-    if (i2c_add_transaction_device(port_handle, device_addr, &dev) != ESP_OK) {
+    if (i2c_add_transaction_device(port_handle, device, &dev) != ESP_OK) {
         return I2C_FAIL;
     }
 
+    const int timeout_ms = device->transfer_timeout_ms > 0 ? device->transfer_timeout_ms : I2C_TIMEOUT_MS;
     int ret = I2C_FAIL;
     if (reg_len == 0) {
-        ret = i2c_master_transmit(dev, data, length, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
+        ret = i2c_master_transmit(dev, data, length, timeout_ms) == ESP_OK ? I2C_OK : I2C_FAIL;
         i2c_master_bus_rm_device(dev);
         return ret;
     }
@@ -123,29 +125,31 @@ int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, ui
     if (length > 0) {
         memcpy(data_stash + reg_len, data, length);
     }
-    ret = i2c_master_transmit(dev, data_stash, reg_len + length, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
+    ret = i2c_master_transmit(dev, data_stash, reg_len + length, timeout_ms) == ESP_OK ? I2C_OK : I2C_FAIL;
     i2c_master_bus_rm_device(dev);
     return ret;
 }
 
-int i2c_dev_read_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, uint8_t* data, uint16_t length) {
+int i2c_dev_read_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, uint8_t* data, uint16_t length) {
+    const int i2c_port = device->i2c_port->port;
     if (i2c_port == I2C_PORT_NO_INIT || (length > 0 && data == NULL)) {
         return I2C_FAIL;
     }
     qmsd_i2c_port_handle_t *port_handle = i2c_port_handle_from_int(i2c_port);
     i2c_master_dev_handle_t dev = NULL;
-    if (i2c_add_transaction_device(port_handle, device_addr, &dev) != ESP_OK) {
+    if (i2c_add_transaction_device(port_handle, device, &dev) != ESP_OK) {
         return I2C_FAIL;
     }
 
+    const int timeout_ms = device->transfer_timeout_ms > 0 ? device->transfer_timeout_ms : I2C_TIMEOUT_MS;
     int ret = I2C_FAIL;
     if (reg_len == 0) {
-        ret = i2c_master_receive(dev, data, length, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
+        ret = i2c_master_receive(dev, data, length, timeout_ms) == ESP_OK ? I2C_OK : I2C_FAIL;
         i2c_master_bus_rm_device(dev);
         return ret;
     }
 
-    ret = i2c_master_transmit_receive(dev, (uint8_t *)&reg_addr, reg_len, data, length, I2C_TIMEOUT_MS) == ESP_OK ? I2C_OK : I2C_FAIL;
+    ret = i2c_master_transmit_receive(dev, (uint8_t *)&reg_addr, reg_len, data, length, timeout_ms) == ESP_OK ? I2C_OK : I2C_FAIL;
     i2c_master_bus_rm_device(dev);
     return ret;
 }

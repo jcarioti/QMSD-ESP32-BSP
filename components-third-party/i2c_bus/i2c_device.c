@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <stdlib.h>
 #include "string.h"
 #include "i2c_device_hal.h"
 #include "i2c_device.h"
@@ -36,7 +37,7 @@ I2CDevice_t i2c_malloc_device(int i2c_num, int8_t sda, int8_t scl, uint32_t freq
     new_device_port->timeout = -1;
     new_device_port->port = I2C_PORT_NO_INIT;
 
-    i2c_device_t* device = (i2c_device_t *)malloc(sizeof(i2c_device_t));
+    i2c_device_t* device = calloc(1, sizeof(*device));
     if (device == NULL) {
         free(new_device_port);
         return NULL;
@@ -161,7 +162,7 @@ int i2c_read_bytes(I2CDevice_t i2c_device, uint32_t reg_addr, uint8_t *data, uin
         i2c_free_bus(i2c_device);
         return I2C_FAIL;
     }
-    err = i2c_dev_read_bytes(device->i2c_port->port, device->addr, reg_addr, reg_len, data, length);
+    err = i2c_dev_read_bytes(device, reg_addr, reg_len, data, length);
     i2c_free_bus(i2c_device);
 
     if (err != I2C_OK) {
@@ -227,7 +228,7 @@ int i2c_write_bytes(I2CDevice_t i2c_device, uint32_t reg_addr, uint8_t *data, ui
         i2c_free_bus(i2c_device);
         return I2C_FAIL;
     }
-    err = i2c_dev_write_bytes(device->i2c_port->port, device->addr, reg_addr, reg_len, data, length);
+    err = i2c_dev_write_bytes(device, reg_addr, reg_len, data, length);
     i2c_free_bus(i2c_device);
 
     if (err != I2C_OK) {
@@ -347,7 +348,7 @@ int i2c_device_valid(I2CDevice_t i2c_device) {
         i2c_free_bus(i2c_device);
         return I2C_FAIL;
     }
-    err = i2c_dev_write_bytes(device->i2c_port->port, device->addr, 0xff, 0, NULL, 0);
+    err = i2c_dev_write_bytes(device, 0xff, 0, NULL, 0);
     i2c_free_bus(i2c_device);
 
     return err;
@@ -367,7 +368,8 @@ int i2c_bus_scan_print(I2CDevice_t i2c_device) {
     }
     printf("--- I2C Scan By Write Method --- \r\n ");
     for (uint8_t addr = 0x08; addr < 0x78; addr++) {
-        err = i2c_dev_write_bytes(device->i2c_port->port, addr, 0xff, 0, NULL, 0);
+        const i2c_device_t probe = { .i2c_port = device->i2c_port, .addr = addr };
+        err = i2c_dev_write_bytes(&probe, 0xff, 0, NULL, 0);
         if (err == I2C_OK) {
             printf("0x%02x, ", addr);
         }
@@ -392,7 +394,8 @@ int i2c_bus_scan_print_by_read(I2CDevice_t i2c_device) {
     }
     printf("--- I2C Scan By Read Method --- \r\n ");
     for (uint8_t addr = 0x08; addr < 0x78; addr++) {
-        err = i2c_dev_read_bytes(device->i2c_port->port, addr, 0xff, 0, &data, 1);
+        const i2c_device_t probe = { .i2c_port = device->i2c_port, .addr = addr };
+        err = i2c_dev_read_bytes(&probe, 0xff, 0, &data, 1);
         if (err == I2C_OK) {
             printf("0x%02x, ", addr);
         }

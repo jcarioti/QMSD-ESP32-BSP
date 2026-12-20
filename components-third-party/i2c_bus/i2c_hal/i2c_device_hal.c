@@ -67,7 +67,9 @@ int i2c_dev_deinit(int i2c_port) {
 // reg len (byte): 0, 1, 2
 // data: NULL or data
 // return: 
-int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length) {
+int i2c_dev_write_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length) {
+    const int i2c_port = device->i2c_port->port;
+    const uint8_t device_addr = device->addr;
     if (i2c_port == I2C_PORT_NO_INIT || (length > 0 && data == NULL)) {
         return I2C_FAIL;
     }
@@ -91,7 +93,9 @@ int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, ui
     return err == ESP_OK ? I2C_OK : err;
 }
 
-int i2c_dev_read_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length) {
+int i2c_dev_read_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length) {
+    const int i2c_port = device->i2c_port->port;
+    const uint8_t device_addr = device->addr;
     if (i2c_port == I2C_PORT_NO_INIT || (length > 0 && data == NULL)) {
         return I2C_FAIL;
     }

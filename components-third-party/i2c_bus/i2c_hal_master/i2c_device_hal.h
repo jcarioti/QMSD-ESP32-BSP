@@ -20,6 +20,8 @@ typedef struct _i2c_device_t {
     i2c_port_obj_t* i2c_port;
     uint8_t reg_bit;
     uint8_t addr;
+    uint32_t scl_wait_us;
+    int transfer_timeout_ms;
 } i2c_device_t;
 
 #define I2C_OK              ESP_OK
@@ -32,10 +34,8 @@ typedef struct _i2c_device_t {
 #define I2C_MUTEX_TAKE(x)           xSemaphoreTakeRecursive(x, portMAX_DELAY)
 #define I2C_MUTEX_GIVE(x)           xSemaphoreGiveRecursive(x)           
 
-// SCD30 can stretch SCL up to 150 ms; size HW stretch limit and SW transfer
-// timeout with margin above both SCD30 spec and ESP32-S3's 2^23/40MHz (~210 ms) step.
-#define I2C_SCL_WAIT_US (150000)
-#define I2C_TIMEOUT_MS (250)
+#define I2C_DEVICE_HAS_TRANSFER_TIMEOUTS
+#define I2C_TIMEOUT_MS (100)
 #define I2C_DEVICE_TAG "I2C-Dev"
 
 #ifndef I2C_NUM_MAX
@@ -66,9 +66,9 @@ typedef struct _i2c_device_t {
 
 #define I2C_PORT_NO_INIT (-1)
 
-int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length);
+int i2c_dev_write_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length);
 
-int i2c_dev_read_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length);
+int i2c_dev_read_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length);
 
 // return port, if not update, return old port, if err, return -1
 int i2c_dev_update_pins(int i2c_num, i2c_port_obj_t* select_port, i2c_port_obj_t* old_port);

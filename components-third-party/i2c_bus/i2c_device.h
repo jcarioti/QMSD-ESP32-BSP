@@ -58,6 +58,19 @@ int i2c_device_change_addr(I2CDevice_t i2c_device, uint32_t addr);
 
 int i2c_device_change_timeout(I2CDevice_t i2c_device, int32_t timeout);
 
+#ifdef I2C_DEVICE_HAS_TRANSFER_TIMEOUTS
+// Configure a device before its first transfer. Zero selects the driver default.
+static inline int i2c_device_set_transfer_timeouts(I2CDevice_t handle, uint32_t scl_wait_us, int transfer_timeout_ms) {
+    i2c_device_t *device = (i2c_device_t *)handle;
+    if (!device || transfer_timeout_ms < 0) {
+        return I2C_ERR_INVALID_ARG;
+    }
+    device->scl_wait_us = scl_wait_us;
+    device->transfer_timeout_ms = transfer_timeout_ms;
+    return I2C_OK;
+}
+#endif
+
 int i2c_device_set_reg_bits(I2CDevice_t i2c_device, uint32_t reg_bit);
 
 int i2c_read_bytes(I2CDevice_t i2c_device, uint32_t reg_addr, uint8_t *data, uint16_t length);

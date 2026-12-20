@@ -63,9 +63,9 @@ typedef struct _i2c_device_t {
 
 #define I2C_PORT_NO_INIT (-1)
 
-int i2c_dev_write_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length);
+int i2c_dev_write_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, const uint8_t *data, uint16_t length);
 
-int i2c_dev_read_bytes(int i2c_port, uint8_t device_addr, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length);
+int i2c_dev_read_bytes(const i2c_device_t *device, uint32_t reg_addr, uint8_t reg_len, uint8_t *data, uint16_t length);
 
 // return port, if not update, return old port, if err, return -1
 int i2c_dev_update_pins(int i2c_num, i2c_port_obj_t* select_port, i2c_port_obj_t* old_port);
